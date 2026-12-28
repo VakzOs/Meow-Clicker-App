@@ -1,0 +1,87 @@
+# Construit Meow-Clicker.exe à partir du dépôt privé VakzOs/Meow-Clicker et le publie dans les Releases d'ici, où le site le prend.
+# Ce dépôt est public pour que la construction soit gratuite ; il ne contient pas de code.
+# Secret SOURCE_TOKEN : jeton limité à VakzOs/Meow-Clicker, « Contents : Read-only ». Jamais plus : des paquets téléchargés tournent à côté.
+# Publier : changer le numéro dans assets/version.txt et VERSION de app.py, fusionner, puis « Run workflow ».
+# Une autre branche que main : l'exe est construit et essayé (artefact Meow-Clicker), rien n'est publié.
+name: Publier
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branche ou commit de Meow-Clicker
+        default: main
+
+permissions: {}
+
+concurrency: publier
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # Actions figées sur un commit : une étiquette déplacée ne change pas ce qui tourne ici.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: VakzOs/Meow-Clicker
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/.*"ProductVersion", "\([0-9.]*\)".*/\1/p' assets/version.txt)
+          [ -n "$version" ]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: 'python -m pip install --require-hashes --only-binary=:all: -r requirements-lock.txt'
+      - run: python -m pytest -q
+      - run: python -m PyInstaller --clean --noconfirm Meow-Clicker.spec
+      - run: python assets/verifier_exe.py
+      - name: Lancer l'exe et photographier la fenêtre
+        run: |
+          $app = Start-Process dist/Meow-Clicker.exe -PassThru
+          Start-Sleep 12
+          python -c "import mss; mss.mss().shot(output='fenetre.png')"
+          Get-Content "$env:APPDATA/Meow-Clicker/journal.txt"
+          if ($app.HasExited) { throw "L'exe s'est fermé tout seul (code $($app.ExitCode))" }
+          if (-not (Get-Process Meow-Clicker | Where-Object MainWindowTitle -like 'Meow Clicker*')) { throw 'Fenêtre introuvable' }
+          Stop-Process -Name Meow-Clicker
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: fenetre
+          path: fenetre.png
+          if-no-files-found: ignore
+          retention-days: 3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Meow-Clicker
+          path: dist/Meow-Clicker.exe
+          retention-days: 3
+
+  # À part : le seul job qui peut publier n'installe et ne lance aucun paquet téléchargé.
+  publier:
+    needs: windows
+    if: inputs.ref == 'main' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: Meow-Clicker
+      # Une version déjà publiée fait échouer cette étape : rien n'est jamais remplacé.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.windows.outputs.version }}
+        run: |
+          gh release create "v$VERSION" Meow-Clicker.exe -R "$GITHUB_REPOSITORY" --title "Meow Clicker $VERSION" \
+            --notes "Pour WARDOGS, sous Windows. L'exe se lance sans installation. Il n'est pas signé : Windows peut demander une confirmation au premier lancement.
+
+          SHA-256 de Meow-Clicker.exe : $(sha256sum Meow-Clicker.exe | cut -d' ' -f1)"
